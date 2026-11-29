@@ -727,7 +727,7 @@ mod tests {
         // does not depend on the host TZ.
         let saved = std::env::var_os("TZ");
         std::env::set_var("TZ", "UTC-3"); // POSIX: 3 hours east of UTC
-        // glibc caches the zone at process start; without this the expectation below is UTC.
+                                          // glibc caches the zone at process start; without this the expectation below is UTC.
         unsafe { tzset() };
 
         let dir = std::env::temp_dir().join("lusty_native_meta_tz_test");
