@@ -716,6 +716,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    extern "C" {
+        fn tzset();
+    }
+
     #[test]
     fn meta_line_renders_local_time() {
         // Regression: the long view rendered UTC time-of-day (mtime modulo a
@@ -723,6 +727,8 @@ mod tests {
         // does not depend on the host TZ.
         let saved = std::env::var_os("TZ");
         std::env::set_var("TZ", "UTC-3"); // POSIX: 3 hours east of UTC
+        // glibc caches the zone at process start; without this the expectation below is UTC.
+        unsafe { tzset() };
 
         let dir = std::env::temp_dir().join("lusty_native_meta_tz_test");
         let _ = fs::remove_dir_all(&dir);
@@ -754,6 +760,7 @@ mod tests {
             Some(v) => std::env::set_var("TZ", v),
             None => std::env::remove_var("TZ"),
         }
+        unsafe { tzset() };
 
         assert_eq!(line, "2026-09-04 06:40");
         let _ = fs::remove_dir_all(&dir);
