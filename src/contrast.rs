@@ -51,6 +51,32 @@ pub fn relative_luminance([r, g, b]: [u8; 3]) -> f64 {
     0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
 }
 
+/// Convert sRGB to Oklab for palette tests. Oklab's `L` is perceptually
+/// uniform, unlike averaging sRGB channels or comparing WCAG luminance alone.
+/// Keeping this test-only avoids paying conversion costs in the renderer: the
+/// verified palette is stored as plain sRGB constants.
+#[cfg(test)]
+pub fn oklab([r, g, b]: [u8; 3]) -> [f64; 3] {
+    fn linear(value: u8) -> f64 {
+        let c = value as f64 / 255.0;
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let (r, g, b) = (linear(r), linear(g), linear(b));
+    let l = 0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b;
+    let m = 0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b;
+    let s = 0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b;
+    let (l, m, s) = (l.cbrt(), m.cbrt(), s.cbrt());
+    [
+        0.210_454_255_3 * l + 0.793_617_785 * m - 0.004_072_046_8 * s,
+        1.977_998_495_1 * l - 2.428_592_205 * m + 0.450_593_709_9 * s,
+        0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766 * s,
+    ]
+}
+
 /// WCAG 2.1 contrast ratio between two colours, 1.0 (identical) ..= 21.0
 /// (black on white). Order does not matter.
 pub fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f64 {
@@ -94,5 +120,14 @@ mod tests {
         assert_eq!(sgr_rgb("48;2;1;2;3;4"), None, "trailing junk");
         assert_eq!(sgr_rgb("48;5;17"), None, "indexed colour, not rgb");
         assert_eq!(sgr_rgb("1;48;2;1;2;3"), None, "attributes are not colours");
+    }
+
+    #[test]
+    fn oklab_maps_srgb_extremes_to_neutral_endpoints() {
+        assert_eq!(oklab([0, 0, 0]), [0.0; 3]);
+        let [lightness, a, b] = oklab([255, 255, 255]);
+        assert!(close(lightness, 1.0));
+        assert!(close(a, 0.0));
+        assert!(close(b, 0.0));
     }
 }

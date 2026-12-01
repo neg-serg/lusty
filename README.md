@@ -7,9 +7,10 @@ terminal UI (raw-mode, eza-style).
 Succeeds the original Vim [LustyExplorer](https://github.com/sjbach/Lusty)
 UX: a fzf-style bottom panel (prompt on top, info line under it, footer hints),
 incremental fuzzy filtering, RU/EN layouts — but with a parallel walker,
-LS_COLORS coloring and metadata views. The look is the fzf profile from
-`FZF_DEFAULT_OPTS` (`❯` prompt, `▶` pointer, `✓` marker, the same palette), so
-the two pickers read as one tool.
+LS_COLORS coloring and metadata views. The layout and glyphs follow the fzf
+profile from `FZF_DEFAULT_OPTS` (`❯` prompt, `▶` pointer, `✓` marker); the
+palette is derived from neg.nvim, with a perceptually ordered steel-blue
+content ramp on black and a spruce selection marker.
 
 ## Features
 
@@ -23,10 +24,10 @@ the two pickers read as one tool.
   starting query (`--query`), a restored last query
   (`$XDG_STATE_HOME/lusty/history`; `LUSTY_HISTORY` overrides the file,
   `LUSTY_HISTORY=0` disables), a display-cell-aware grid (CJK/emoji names stay
-  aligned), the shared fzf-profile `theme.toml` (glyphs + palette, same file
-  as the nvim picker) and an asynchronous right-hand preview pane (chafa / git
-  diff /
-  man) that places images with the kitty graphics protocol when the terminal
+  aligned), the shared `theme.toml` (fzf-compatible glyphs + neg.nvim palette,
+  the same file as the nvim picker) and an asynchronous right-hand preview pane
+  (chafa / git diff / man) that places images with the kitty graphics protocol
+  when the terminal
   supports it (`LUSTY_KITTY=0` disables, ANSI art otherwise)
 - `serve` subcommand: headless backend for the nvim picker split — no
   terminal buffer involved, so it renders reliably even inside a web xterm
@@ -166,7 +167,7 @@ Invariants (each one is asserted in the test suite):
   anywhere, which is what makes `cancel` a jump instead of an exit.
 - **no state is encoded in colour alone**: `H`/`I`/`L`/`R`, `(N)` marks and
   `-N` are letters and digits, and the `▶`/`▌`/`✓` glyphs are shapes, not
-  tints (the palette itself is the fzf profile; see Colour profile).
+  tints (see Colour invariants).
 
 Environment and flags for this layer:
 
@@ -193,16 +194,20 @@ does not know keeps the `LS_COLORS` foreground.
 
 ### Colour invariants
 
-The palette is the fzf profile from `FZF_DEFAULT_OPTS`: `bg`/`fg`/`fg+`,
-`hl`/`hl+`, `border`, `separator`, `info`, `input`, `pointer`, `marker` and
-`footer`, with the `❯`/`▶`/`✓` glyphs. `src/contrast.rs` still guards the
-three roles the eye follows — the current line, the query and the footer are
-held to 4.5:1 on the background and fall back to the default value when a
-hand-edited `theme.toml` would swallow them. The dim tones (`fg`, `hl`, `info`)
-are the profile's deliberate low-contrast choices and are honoured verbatim;
-the tests pin the exact palette instead of imposing AA floors on them. The
-pointer/marker/gutter are different glyphs, so the cursor and the marks are
-never encoded in colour alone.
+The palette uses neg.nvim anchors while retaining fzf role names: `bg`/`fg`/
+`fg+`, `hl`/`hl+`, `border`, `separator`, `info`, `input`, `pointer`, `marker`
+and `footer`, with the `❯`/`▶`/`✓` glyphs. Tests pin the exact values and use
+Oklab to keep the list → match → current-match → current-line ramp monotonic
+in perceptual lightness; cold roles also stay inside the theme's hue and chroma
+envelope. Every functional text role meets WCAG 2.x AA (4.5:1) on the default
+black background, the selection marker meets the 3:1 non-text floor, and the
+border/separator remain above the decorative-visibility floor.
+
+`src/contrast.rs` guards custom themes at load time: the current line, query
+and footer fall back to their defaults when a hand-edited background would
+swallow them. Other custom roles remain verbatim, including deliberately dim
+ones. The pointer/marker/gutter are different glyphs, so the cursor and marks
+are never encoded in colour alone.
 
 ## serve protocol
 

@@ -1983,31 +1983,32 @@ impl App {
 /// ten entry rows and the two-row footer.
 const OUTER_ROWS: usize = 16;
 
-/// Default glyphs and palette: the fzf profile from `FZF_DEFAULT_OPTS`
-/// (modules/user/nix-maid/cli/search.nix), so the picker reads as the same
-/// tool as fzf. `theme.toml` overrides any value; the nvim front-end reads
-/// the same file, which keeps one source of truth for both interfaces.
+/// Default glyphs follow the fzf profile; colours come from neg.nvim's black,
+/// steel-blue and spruce palette. The content ramp is ordered by Oklab
+/// lightness, not by sRGB channel values, and the tests hold functional text
+/// to WCAG AA. `theme.toml` overrides any value; the nvim front-end reads the
+/// same file, which keeps one source of truth for both interfaces.
 const DEFAULT_PROMPT: &str = "❯  ";
 const DEFAULT_POINTER: &str = "▶";
 const DEFAULT_MARKER: &str = "✓";
 const DEFAULT_BG: [u8; 3] = [0x00, 0x00, 0x00];
-const DEFAULT_FG: [u8; 3] = [0x4f, 0x5d, 0x78];
-const DEFAULT_FG_CURRENT: [u8; 3] = [0x8d, 0xa6, 0xb2];
-const DEFAULT_HL: [u8; 3] = [0x54, 0x6c, 0x8a];
-const DEFAULT_HL_CURRENT: [u8; 3] = [0x00, 0x5f, 0xaf];
-const DEFAULT_BORDER: [u8; 3] = [0x0b, 0x25, 0x36];
-const DEFAULT_SEPARATOR: [u8; 3] = [0x0b, 0x25, 0x36];
-const DEFAULT_INFO: [u8; 3] = [0x3f, 0x58, 0x76];
-const DEFAULT_INPUT: [u8; 3] = [0x6c, 0x7e, 0x96];
-const DEFAULT_PROMPT_FG: [u8; 3] = [0x00, 0x5f, 0xaf];
-const DEFAULT_POINTER_FG: [u8; 3] = [0x00, 0x5f, 0xaf];
-const DEFAULT_MARKER_FG: [u8; 3] = [0x04, 0x14, 0x1c];
-const DEFAULT_FOOTER_FG: [u8; 3] = [0xff, 0xff, 0xff];
-const DEFAULT_PREVIEW_FG: [u8; 3] = [0x4f, 0x5d, 0x78];
+const DEFAULT_FG: [u8; 3] = [0x6c, 0x7e, 0x96];
+const DEFAULT_FG_CURRENT: [u8; 3] = [0xd1, 0xe5, 0xff];
+const DEFAULT_HL: [u8; 3] = [0x70, 0x95, 0xb0];
+const DEFAULT_HL_CURRENT: [u8; 3] = [0xa5, 0xc1, 0xe6];
+const DEFAULT_BORDER: [u8; 3] = [0x23, 0x3b, 0x58];
+const DEFAULT_SEPARATOR: [u8; 3] = [0x1c, 0x33, 0x4e];
+const DEFAULT_INFO: [u8; 3] = [0x60, 0x77, 0x94];
+const DEFAULT_INPUT: [u8; 3] = [0xd1, 0xe5, 0xff];
+const DEFAULT_PROMPT_FG: [u8; 3] = [0x36, 0x7c, 0xb0];
+const DEFAULT_POINTER_FG: [u8; 3] = [0x47, 0x79, 0xb3];
+const DEFAULT_MARKER_FG: [u8; 3] = [0x00, 0x7a, 0x66];
+const DEFAULT_FOOTER_FG: [u8; 3] = [0x73, 0x87, 0xa1];
+const DEFAULT_PREVIEW_FG: [u8; 3] = [0x6e, 0x87, 0x9f];
 
 /// Resolved look shared with the nvim front-end: `theme.toml` carries the
-/// glyphs ([lusty.profile]) and the fzf palette ([lusty.colors]). Defaults are
-/// the profile itself, so a missing file still renders like fzf.
+/// glyphs ([lusty.profile]) and the neg.nvim palette ([lusty.colors]). Defaults
+/// mirror that file, so a missing file does not change the interface.
 struct Theme {
     prompt: String,
     pointer: String,
@@ -2166,9 +2167,8 @@ fn load_theme() -> Theme {
     t.sanitized()
 }
 
-/// Resolved theme as `key\tvalue` lines, used by `--theme-map` and the nvim
-/// parity smoke (colours are `#rrggbb`). Both readers resolve every key, so
-/// the fixture comparison cannot drift.
+/// Resolved theme as `key\tvalue` lines for `--theme-map` (colours are
+/// `#rrggbb`). Both readers resolve every key, so callers can compare them.
 pub fn theme_dump() -> Vec<(String, String)> {
     let t = load_theme();
     let hex = |c: [u8; 3]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
@@ -3063,38 +3063,46 @@ mod contrast_invariants {
     use super::*;
 
     #[test]
-    fn the_default_theme_is_the_fzf_profile() {
-        // Pinned to FZF_DEFAULT_OPTS (modules/user/nix-maid/cli/search.nix):
-        // a drift in either place is a style regression, not a matter of taste.
+    fn the_default_theme_uses_neg_nvim_anchors() {
+        // Exact neg.nvim values keep the TUI and the editor in one visual
+        // family; the glyphs alone continue to follow FZF_DEFAULT_OPTS.
         let t = theme_default();
-        assert_eq!((t.bg, t.fg), ([0x00, 0x00, 0x00], [0x4f, 0x5d, 0x78]));
-        assert_eq!(t.fg_current, [0x8d, 0xa6, 0xb2]);
+        assert_eq!((t.bg, t.fg), ([0x00, 0x00, 0x00], [0x6c, 0x7e, 0x96]));
+        assert_eq!(t.fg_current, [0xd1, 0xe5, 0xff]);
         assert_eq!(
             (t.hl, t.hl_current),
-            ([0x54, 0x6c, 0x8a], [0x00, 0x5f, 0xaf])
+            ([0x70, 0x95, 0xb0], [0xa5, 0xc1, 0xe6])
         );
-        assert_eq!(t.border, [0x0b, 0x25, 0x36]);
-        assert_eq!(t.separator, [0x0b, 0x25, 0x36]);
-        assert_eq!(t.info, [0x3f, 0x58, 0x76]);
-        assert_eq!(t.input, [0x6c, 0x7e, 0x96]);
+        assert_eq!(t.border, [0x23, 0x3b, 0x58]);
+        assert_eq!(t.separator, [0x1c, 0x33, 0x4e]);
+        assert_eq!(t.info, [0x60, 0x77, 0x94]);
+        assert_eq!(t.input, [0xd1, 0xe5, 0xff]);
         assert_eq!(
             (t.prompt_fg, t.pointer_fg),
-            ([0x00, 0x5f, 0xaf], [0x00, 0x5f, 0xaf])
+            ([0x36, 0x7c, 0xb0], [0x47, 0x79, 0xb3])
         );
-        assert_eq!(t.marker_fg, [0x04, 0x14, 0x1c]);
-        assert_eq!(t.footer_fg, [0xff, 0xff, 0xff]);
+        assert_eq!(t.marker_fg, [0x00, 0x7a, 0x66]);
+        assert_eq!(t.footer_fg, [0x73, 0x87, 0xa1]);
+        assert_eq!(t.preview_fg, [0x6e, 0x87, 0x9f]);
         assert_eq!(t.prompt, "❯  ");
         assert_eq!(t.pointer, "▶");
         assert_eq!(t.marker, "✓");
     }
 
     #[test]
-    fn the_text_the_eye_follows_stays_readable() {
+    fn every_functional_text_role_meets_wcag_aa() {
         let t = theme_default();
         for (name, fg) in [
+            ("list text", t.fg),
             ("current line", t.fg_current),
+            ("match", t.hl),
+            ("current match", t.hl_current),
             ("query", t.input),
+            ("prompt", t.prompt_fg),
+            ("pointer", t.pointer_fg),
+            ("info", t.info),
             ("footer", t.footer_fg),
+            ("preview", t.preview_fg),
         ] {
             let ratio = contrast::contrast_ratio(fg, t.bg);
             assert!(
@@ -3106,33 +3114,65 @@ mod contrast_invariants {
     }
 
     #[test]
-    fn the_dim_tones_stay_perceivable() {
-        // The profile is deliberately low-contrast: the list text and the
-        // match tones stay above the non-text UI floor, the info line is
-        // decorative and only has to be perceivable.
+    fn the_content_ramp_is_ordered_in_oklab() {
         let t = theme_default();
-        for (name, fg) in [
-            ("list text", t.fg),
-            ("match", t.hl),
-            ("current match", t.hl_current),
-        ] {
-            let ratio = contrast::contrast_ratio(fg, t.bg);
+        let lightness = |color| contrast::oklab(color)[0];
+        let ramp = [t.fg, t.hl, t.hl_current, t.fg_current];
+        for pair in ramp.windows(2) {
             assert!(
-                ratio >= contrast::MIN_UI,
-                "the {name} tone is {ratio:.2}:1 on the popup, need {}:1",
-                contrast::MIN_UI
+                lightness(pair[0]) < lightness(pair[1]),
+                "the content ramp must get brighter in perceptual order: {pair:?}"
             );
         }
-        let info = contrast::contrast_ratio(t.info, t.bg);
+
+        // All cold roles stay in neg's blue/steel hue family and below the
+        // chroma of the old #005faf accent (0.148), so the frame is not neon.
+        for color in [
+            t.fg,
+            t.fg_current,
+            t.hl,
+            t.hl_current,
+            t.border,
+            t.separator,
+            t.info,
+            t.input,
+            t.prompt_fg,
+            t.pointer_fg,
+            t.footer_fg,
+            t.preview_fg,
+        ] {
+            let [_, a, b] = contrast::oklab(color);
+            let chroma = a.hypot(b);
+            let hue = b.atan2(a).to_degrees().rem_euclid(360.0);
+            assert!(chroma <= 0.12, "cold role {color:?} has chroma {chroma:.3}");
+            assert!(
+                (225.0..=270.0).contains(&hue),
+                "cold role {color:?} has hue {hue:.1}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_frame_and_selection_cues_stay_perceivable() {
+        let t = theme_default();
+        let marker = contrast::contrast_ratio(t.marker_fg, t.bg);
         assert!(
-            info >= contrast::MIN_DECOR,
-            "the info tone is {info:.2}:1 on the popup, need {}:1",
-            contrast::MIN_DECOR
+            marker >= contrast::MIN_UI,
+            "the marker is {marker:.2}:1 on the popup, need {}:1",
+            contrast::MIN_UI
         );
-        // The frame is the faintest paint in the profile (#0b2536 on black): a
-        // hairline, visible but never louder than the content.
-        let frame = contrast::contrast_ratio(t.border, t.bg);
-        assert!(frame > 1.2, "the frame hairline is {frame:.2}:1 on black");
+        for (name, color) in [("border", t.border), ("separator", t.separator)] {
+            let ratio = contrast::contrast_ratio(color, t.bg);
+            assert!(
+                ratio >= contrast::MIN_DECOR,
+                "the {name} is {ratio:.2}:1 on the popup, need {}:1",
+                contrast::MIN_DECOR
+            );
+        }
+        assert!(
+            contrast::contrast_ratio(t.border, t.bg) > contrast::contrast_ratio(t.separator, t.bg),
+            "the outer frame stays stronger than an internal separator"
+        );
     }
 
     #[test]
