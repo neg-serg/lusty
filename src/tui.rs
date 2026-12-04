@@ -48,37 +48,6 @@ fn kitty_enabled() -> bool {
     }
 }
 
-/// Where the standalone picker remembers the last typed query. `LUSTY_HISTORY`
-/// overrides the path; `LUSTY_HISTORY=0` (or `off`) disables the feature.
-fn history_file() -> Option<PathBuf> {
-    if let Ok(v) = std::env::var("LUSTY_HISTORY") {
-        let v = v.trim();
-        if v == "0" || v.eq_ignore_ascii_case("off") {
-            return None;
-        }
-        if !v.is_empty() {
-            return Some(PathBuf::from(v));
-        }
-    }
-    let base = std::env::var("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state"))
-        })?;
-    Some(base.join("lusty").join("history"))
-}
-
-/// Last query from the history file (first line), or "" when absent.
-fn load_history() -> String {
-    history_file()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| s.lines().next().map(str::to_string))
-        .unwrap_or_default()
-}
-
 /// Emit the selection: one `ACTION<TAB>PATH` line per path, in the order the
 /// caller collected them (mark order). Paths go out as raw bytes so a non-UTF8
 /// name reaches the consumer verbatim instead of through a lossy `display()`.
@@ -211,19 +180,7 @@ fn type_into(query: &mut String, ch: char) -> bool {
     }
 }
 
-/// Persist the current query so the next run starts filtered the same way
-/// (the nvim pickers restore their last input in the same fashion).
-fn store_history(query: &str) {
-    let Some(path) = history_file() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(path, format!("{query}\n"));
-}
-
-/// Entry layout of the standalone popup: a plain single column, an adaptive
+/// Entry layout of the standalone panel: a plain single column, an adaptive
 /// multi-column grid, or the eza -l style rows with mode/size/date.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewMode {
@@ -268,11 +225,17 @@ pub struct App {
     offset: usize,
     size: (usize, usize),
     cursor_row: Option<usize>,
-    box_w: usize,            // popup inner width (content columns between the borders)
-    box_h: usize,            // popup outer height including the two border rows
-    pop_top: usize,          // 0-based screen row of the popup top border
-    ui_rows: Option<usize>,  // user popup height (outer rows incl borders)
-    ui_width: Option<usize>, // user popup width (outer columns incl borders)
+    box_w: usize,   // panel width in columns (the whole panel, no frame)
+    box_h: usize,   // panel height in rows (the whole panel, no frame)
+    pop_top: usize, // 0-based screen row of the panel's first row
+    /// Row under the launch command line: the panel hangs from here and a
+    /// resize only moves it up when it no longer fits below that row.
+    anchor: usize,
+    /// Band the last frame occupied: (top row, height). `draw` erases it
+    /// first, so a moved, resized or shrunken panel leaves no stale rows.
+    drawn: Option<(usize, usize)>,
+    ui_rows: Option<usize>,  // user panel height in rows
+    ui_width: Option<usize>, // user panel width in columns
     view: ViewMode,          // list (one column), grid (adaptive) or long (meta rows)
     icons: bool,             // nerd-font icons per entry + dir icon before the prompt
     reverse: bool,           // eza --reverse per depth
@@ -317,7 +280,7 @@ impl App {
             opts,
             hidden: None,
             dots: None,
-            query: load_history(),
+            query: String::new(),
             ranked: Vec::new(),
             needs_rank: true,
             selected: 0,
@@ -328,6 +291,8 @@ impl App {
             box_w: 78,
             box_h: OUTER_ROWS,
             pop_top: 0,
+            anchor: 0,
+            drawn: None,
             ui_rows: None,
             ui_width: None,
             view: ViewMode::List,
@@ -389,10 +354,6 @@ impl App {
         self.dots_on = on;
     }
 
-    /// Override the popup size. CLI flags win over LUSTY_ROWS/LUSTY_WIDTH
-    /// env vars; None keeps the default (16 outer rows like fzf
-    /// `--height=16`, full terminal columns: the prompt, the info line, ten
-    /// entry rows and the footer).
     /// Apply eza-style order tweaks to in-memory listings.
     pub fn set_sort(&mut self, reverse: bool, dirs_first: bool) {
         self.reverse = reverse;
@@ -438,6 +399,10 @@ impl App {
         self.offset = 0;
     }
 
+    /// Override the panel size. CLI flags win over LUSTY_ROWS/LUSTY_WIDTH
+    /// env vars; None keeps the default (16 rows like fzf `--height=16`, full
+    /// terminal columns: the prompt, the info line, thirteen entry rows and
+    /// the key hints).
     pub fn set_ui(&mut self, rows: Option<usize>, width: Option<usize>) {
         let env_usize = |name: &str| {
             std::env::var(name)
@@ -717,7 +682,6 @@ impl App {
         // exit anyway, so clear the frame and print the selection.
         let mut so = self.leave()?;
         write_selection(&mut so, action, &paths)?;
-        store_history(&self.query);
         std::process::exit(0);
     }
 
@@ -734,7 +698,6 @@ impl App {
         let items = paths::insert_paths(&paths, self.history.session_start());
         let mut so = self.leave()?;
         write_lines(&mut so, "insert", &items)?;
-        store_history(&self.query);
         std::process::exit(0);
     }
 
@@ -905,11 +868,9 @@ impl App {
             Action::ToggleHelp => {
                 self.help_on = !self.help_on;
                 self.help_offset = 0;
-                self.compute_box();
-                let h = self.size.1;
-                if self.pop_top + self.box_h > h {
-                    self.pop_top = h.saturating_sub(self.box_h);
-                }
+                // The overlay changes the panel height; the anchor decides
+                // where it hangs once the box fits again.
+                self.resize_to(self.size.0, self.size.1);
             }
         }
         Ok(None)
@@ -956,11 +917,11 @@ impl App {
         } else {
             self.pop_top = r0;
         }
+        // The anchor is the row the panel hangs from; a resize keeps it there
+        // and only pulls the panel up when it stops fitting below.
+        self.anchor = self.pop_top;
         let result = self.loop_events(&mut stdout);
-        // Remember the query for the next run (cancel path; `open` stores it
-        // before its own exit).
-        store_history(&self.query);
-        // Clear first, then park the cursor at the top of the popup area
+        // Clear first, then park the cursor at the top of the panel area
         // so the shell continues directly under the command line.
         self.clear_panel(&mut stdout)?;
         write!(stdout, "{esc}[{};1H", self.panel_top() + 1)?;
@@ -1072,14 +1033,14 @@ fn grid_offset(selected: usize, offset: usize, n: usize, rows: usize, cols: usiz
 }
 
 impl App {
-    /// Recompute the popup box size from the current screen size and the
-    /// user overrides (--rows/--width or LUSTY_ROWS/LUSTY_WIDTH). Both
-    /// dimensions are clamped so the outer box never exceeds the terminal;
-    /// defaults are OUTER_ROWS rows and the full terminal width.
+    /// Recompute the panel size from the current screen size and the user
+    /// overrides (--rows/--width or LUSTY_ROWS/LUSTY_WIDTH). Both dimensions
+    /// are clamped so the panel never exceeds the terminal; defaults are
+    /// OUTER_ROWS rows and the full terminal width.
     fn compute_box(&mut self) {
         let (w, h) = self.size;
         let outer_h = match self.ui_rows {
-            Some(r) => r.clamp(4, 200).min(h),
+            Some(r) => r.clamp(2, 200).min(h),
             None => OUTER_ROWS.min(h),
         };
         // The help overlay needs one row per action plus the built-in block:
@@ -1087,8 +1048,8 @@ impl App {
         // the overlay closes, so `?` is a real help screen and not a teaser
         // clipped to five rows.
         let outer_h = if self.help_on {
-            // Borders, prompt, info line and the two-row footer also fit.
-            outer_h.max((self.help_len() + 5).min(h))
+            // Prompt, info line and the footer row also fit.
+            outer_h.max((self.help_len() + 3).min(h))
         } else {
             outer_h
         };
@@ -1097,7 +1058,7 @@ impl App {
             Some(uw) => uw.clamp(10, 400).min(w),
             None => w, // default: span the whole terminal width
         };
-        self.box_w = outer_w.saturating_sub(2);
+        self.box_w = outer_w;
         let envw = std::env::var("LUSTY_PREVIEW_WIDTH")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok());
@@ -1105,17 +1066,25 @@ impl App {
         self.preview_w = pw.clamp(20, self.box_w.saturating_sub(21).max(20));
     }
 
-    /// Rows of the entry area inside the borders: prompt, info line and the
-    /// two-row footer excluded.
+    /// Apply a terminal resize. The panel keeps hanging from its anchor row
+    /// (the row under the launch command line) and only moves up when it no
+    /// longer fits; everything else is a recompute of the box.
+    fn resize_to(&mut self, cols: usize, rows: usize) {
+        self.size = (cols, rows);
+        self.compute_box();
+        self.pop_top = self.anchor.min(rows.saturating_sub(self.box_h));
+    }
+
+    /// Rows of the entry area: the prompt, the info line and the footer row
+    /// excluded. The panel is frameless, so every row is content.
     ///
-    /// fzf layout (`--layout=reverse`, `--info=default`, footer): the prompt
-    /// sits on the first inner row, the info line right under it, the entries
-    /// follow and the footer (separator + hints) closes the frame. Tight
-    /// windows drop the footer first and then the info line, so a `--rows 4`
-    /// strip still shows one entry.
+    /// The layout follows fzf (`--layout=reverse`, `--info=default`): the
+    /// prompt sits on the first row, the info line right under it, the
+    /// entries follow and the key hints close the panel. Tight windows drop
+    /// the info line first and then the hints, so a `--rows 3` strip still
+    /// shows two entries.
     fn content_rows(&self) -> usize {
-        let inside = self.box_h.saturating_sub(2);
-        inside
+        self.box_h
             .saturating_sub(1) // prompt
             .saturating_sub(self.info_row())
             .saturating_sub(self.footer_rows())
@@ -1125,13 +1094,13 @@ impl App {
     /// One row for the `matched/total` line under the prompt; dropped when
     /// prompt + info + one entry no longer fit.
     fn info_row(&self) -> usize {
-        usize::from(self.box_h.saturating_sub(2) >= 3)
+        usize::from(self.box_h >= 4)
     }
 
-    /// Two rows for the footer: the separator line and the key hints. Dropped
-    /// when they would leave no entry row at all.
+    /// One row for the key hints at the bottom of the panel. Dropped when it
+    /// would leave no entry row at all.
     fn footer_rows(&self) -> usize {
-        2 * usize::from(self.box_h.saturating_sub(2) >= 6)
+        usize::from(self.box_h >= 5)
     }
 
     /// The long view only earns its meta columns when at least two entry rows
@@ -1172,14 +1141,14 @@ impl App {
         }
     }
 
-    /// 0-based screen row of the popup top border, fixed at startup to
-    /// sit directly under the command line the picker was launched from.
+    /// 0-based screen row of the panel's first row, fixed at startup to sit
+    /// directly under the command line the picker was launched from.
     fn panel_top(&self) -> usize {
         self.pop_top
     }
 
     /// Adaptive columns: as many as the content needs (ceil(total/rows)),
-    /// no more than fit the popup width given the widest name (capped at 20).
+    /// no more than fit the panel width given the widest name (capped at 20).
     fn max_cols(&mut self) -> usize {
         let w = self.content_w();
         let rows = self.list_rows();
@@ -1190,7 +1159,7 @@ impl App {
         needed.min(byw).clamp(1, 8)
     }
 
-    /// Entry columns for the current view: the grid adapts to the popup, the
+    /// Entry columns for the current view: the grid adapts to the panel, the
     /// list and long views are a single column.
     fn view_cols(&mut self) -> usize {
         match self.view {
@@ -1510,16 +1479,11 @@ impl App {
                         }
                     }
                     Event::Resize(c, r) => {
-                        // Keep the box inside the new grid: recompute dimensions
-                        // from the fresh size and pull the box up if it no
-                        // longer fits below its current top row.
-                        self.size = (c as usize, r as usize);
-                        self.compute_box();
-                        let h = self.size.1;
-                        if self.pop_top + self.box_h > h {
-                            self.pop_top = h.saturating_sub(self.box_h);
-                        }
+                        // Recompute the box from the fresh size; the panel
+                        // keeps its anchor row unless it stops fitting.
+                        self.resize_to(c as usize, r as usize);
                     }
+
                     _ => {}
                 }
                 self.clamp_offset(self.list_rows());
@@ -1529,35 +1493,23 @@ impl App {
     }
 
     /// Close one content row: pad the list part to the list width and, with
-    /// the preview pane open, add the divider plus that row's pane cell.
-    fn close_row(
-        &mut self,
-        frame: &mut String,
-        line: &mut String,
-        r: usize,
-        esc: char,
-        lw: usize,
-        w: usize,
-    ) {
+    /// the preview pane open, append the divider plus that row's pane cell.
+    fn close_row(&mut self, line: &mut String, r: usize, esc: char, lw: usize, w: usize) {
         if self.preview_on {
             // Left: the entry grid clipped to the list area.
             ansi_pad(line, lw);
-            frame.push_str(line);
-            line.clear();
-            // Divider between list and preview pane.
+            // Divider between list and preview pane: the dim separator tone,
+            // so the pane reads as a second column rather than a frame.
             let th = theme();
-            frame.push_str(&format!("{esc}[{}m", th.fg_sgr(th.border)));
-            frame.push('\u{2502}'); // \u2502
-            frame.push_str(&format!("{esc}[0m"));
+            line.push_str(&format!("{esc}[{}m", th.fg_sgr(th.separator)));
+            line.push('\u{2502}'); // \u2502
+            line.push_str(&format!("{esc}[{}m", th.bg_sgr(th.bg)));
             // Right: one pre-rendered pane row.
             if let Some(prow) = self.pane.get(r) {
-                frame.push_str(prow);
+                line.push_str(prow);
             }
-            frame.push_str(&format!("{esc}[{}m", theme().bg_sgr(theme().bg)));
-        } else {
-            ansi_pad(line, w);
-            frame.push_str(line);
         }
+        ansi_pad(line, w);
     }
 
     /// Render one frame. Generic over the writer so tests can render into a
@@ -1588,7 +1540,7 @@ impl App {
         let top = self.pop_top;
         let bh = self.box_h;
         let rows = self.list_rows();
-        // The grid adapts to the popup; the list and long views use one
+        // The grid adapts to the panel; the list and long views use one
         // full-width column.
         let cols = self.view_cols();
         // Multi-column layouts size every column; a single column spans the
@@ -1596,38 +1548,26 @@ impl App {
         let col_w = if cols > 1 { self.col_width() } else { lw };
         let th = theme();
         let bg = th.bg_sgr(th.bg);
-        let border = th.fg_sgr(th.border);
-        let revert = format!("{esc}[22;23;24;39;{bg}m"); // default fg on popup bg
+        let revert = format!("{esc}[22;23;24;39;{bg}m"); // default fg on panel bg
         let mut frame = String::with_capacity((w + 64) * (bh + 2));
         frame.push_str(&format!("{esc}[?25l"));
-
-        // Top border: sharp frame (fzf `--border=sharp`) with the browsed
-        // directory in the border-label slot, where fzf keeps the context that
-        // does not belong in the query.
-        let label = self.border_label(w.saturating_sub(5));
-        frame.push_str(&format!("{esc}[{};1H", top + 1));
-        frame.push_str(&format!("{esc}[{bg}m{esc}[{border}m"));
-        frame.push('\u{250c}'); // \u250c
-        let mut used = 0usize;
-        if !label.is_empty() {
-            frame.push('\u{2500}'); // \u2500
-            frame.push(' ');
-            frame.push_str(&format!("{esc}[{}m", th.fg_sgr(th.info)));
-            frame.push_str(&label);
-            frame.push_str(&format!("{esc}[{border}m"));
-            frame.push(' ');
-            used = str_width(&label) + 3;
+        // The panel is frameless: nothing hides a stale row, so erase the band
+        // the previous frame occupied first. A resize, the taller help overlay
+        // or a moved anchor then leaves no half-drawn rows behind.
+        let (old_top, old_h) = self.drawn.unwrap_or((top, bh));
+        for r in old_top.min(top)..(old_top + old_h).max(top + bh) {
+            if r < self.size.1 {
+                frame.push_str(&format!("{esc}[{};1H{esc}[K", r + 1));
+            }
         }
-        for _ in used..w {
-            frame.push('\u{2500}'); // \u2500
-        }
-        frame.push('\u{2510}'); // \u2510
-        frame.push_str(&format!("{esc}[0m{esc}[K"));
-        // fzf layout: the prompt is the first inner row, the info line sits
-        // right under it, the entries follow and the footer (separator + key
-        // hints) closes the frame. The long view spends the first entry row on
-        // a column header, so its entries start one row lower.
+        // Frameless layout: the prompt is the first row, the info line sits
+        // right under it, the entries follow and the key hints close the
+        // panel. The browsed directory rides at the tail of the info line,
+        // where fzf keeps the context that does not belong in the query. The
+        // long view spends the first entry row on a column header, so its
+        // entries start one row lower.
         let info_rows = self.info_row();
+        let footer_rows = self.footer_rows();
         let entries_top = 1 + info_rows;
         let entries_area = self.content_rows();
         let footer_start = entries_top + entries_area;
@@ -1636,21 +1576,16 @@ impl App {
         } else {
             None
         };
-        for r in 0..(bh.saturating_sub(2)) {
-            frame.push_str(&format!("{esc}[{};1H", top + 2 + r));
-            frame.push_str(&format!("{esc}[{bg}m{esc}[{border}m"));
-            frame.push('\u{2502}'); // \u2502
+        for r in 0..bh {
+            frame.push_str(&format!("{esc}[{};1H", top + 1 + r));
+            frame.push_str(&format!("{esc}[{bg}m"));
             let mut line = String::new();
             if r == 0 {
-                // Prompt row: fzf's `❯  ` glyph and the query; the terminal
+                // Prompt row: the `❯  ` glyph and the query; the terminal
                 // cursor is parked at the end of the query after the frame.
                 line = self.prompt_line();
-                ansi_pad(&mut line, w);
-                frame.push_str(&line);
             } else if info_rows == 1 && r == 1 {
                 line = self.info_line(w);
-                ansi_pad(&mut line, w);
-                frame.push_str(&line);
             } else if r >= entries_top && r < footer_start {
                 let er = r - entries_top;
                 // Entry index inside the list (the long-view header is not
@@ -1666,14 +1601,14 @@ impl App {
                         line.push_str(&sanitize_display(text));
                         line.push_str(&revert);
                     }
-                    self.close_row(&mut frame, &mut line, er, esc, lw, w);
+                    self.close_row(&mut line, er, esc, lw, w);
                 } else if long_header.is_some() && er == 0 {
                     let h = long_header.as_deref().unwrap_or_default();
                     // Two cells for the pointer/marker columns, so NAME lines
                     // up with the names below.
                     line.push_str(&format!("{esc}[{}m  {h} NAME", th.fg_sgr(th.info)));
                     line.push_str(&revert);
-                    self.close_row(&mut frame, &mut line, er, esc, lw, w);
+                    self.close_row(&mut line, er, esc, lw, w);
                 } else if let Some(er) = entry_row {
                     for c in 0..cols {
                         // Column-major, the same mapping `grid_index` and the
@@ -1687,7 +1622,7 @@ impl App {
                             let marked = self.is_marked(&e.path(&root_path));
                             let selected = pos == self.selected;
                             // fzf line prefix: the pointer `▶` on the current
-                            // row, the gutter bar `▌` elsewhere, then the
+                            // row and a blank cell on every other one, then the
                             // marker column with `✓` on marked rows. No
                             // background tint: the current line is only fg+.
                             if selected {
@@ -1696,8 +1631,6 @@ impl App {
                                     th.fg_sgr(th.pointer_fg),
                                     th.pointer
                                 ));
-                            } else if cols == 1 {
-                                cell.push_str(&format!("{esc}[{}m\u{258c}", th.fg_sgr(th.fg)));
                             } else {
                                 cell.push(' ');
                             }
@@ -1775,38 +1708,18 @@ impl App {
                             line.push_str("  ");
                         }
                     }
-                    self.close_row(&mut frame, &mut line, er, esc, lw, w);
+                    self.close_row(&mut line, er, esc, lw, w);
                 } else {
                     ansi_pad(&mut line, lw);
-                    self.close_row(&mut frame, &mut line, er, esc, lw, w);
+                    self.close_row(&mut line, er, esc, lw, w);
                 }
-            } else if r == footer_start && self.footer_rows() == 2 {
-                // Footer border: the line fzf draws above the key hints.
-                line.push_str(&format!("{esc}[{}m", th.fg_sgr(th.border)));
-                line.push_str(&"\u{2500}".repeat(w));
-                line.push_str(&revert);
-                frame.push_str(&line);
-            } else if r == footer_start + 1 && self.footer_rows() == 2 {
-                line = self.footer_line();
-                ansi_pad(&mut line, w);
-                frame.push_str(&line);
-            } else {
-                ansi_pad(&mut line, w);
-                frame.push_str(&line);
+            } else if footer_rows == 1 && r == footer_start {
+                line = self.footer_line(w);
             }
-            frame.push_str(&format!("{esc}[{border}m"));
-            frame.push('\u{2502}'); // \u2502
+            ansi_pad(&mut line, w);
+            frame.push_str(&line);
             frame.push_str(&format!("{esc}[0m{esc}[K"));
         }
-        // Bottom border.
-        frame.push_str(&format!("{esc}[{};1H", top + bh));
-        frame.push_str(&format!("{esc}[{bg}m{esc}[{border}m"));
-        frame.push('\u{2514}'); // \u2514
-        for _ in 0..w {
-            frame.push('\u{2500}'); // \u2500
-        }
-        frame.push('\u{2518}'); // \u2518
-        frame.push_str(&format!("{esc}[0m{esc}[K"));
         // Kitty image placement: emitted once per image (the escape sequence is
         // large, so redraws must not resend it). A stale image is deleted when
         // the selection moves to a non-image or the preview closes.
@@ -1816,7 +1729,7 @@ impl App {
             if self.kitty_drawn {
                 frame.push_str("\x1b_Ga=d\x1b\\");
             }
-            frame.push_str(&format!("{esc}[{};{}H", top + 2, lw + 3));
+            frame.push_str(&format!("{esc}[{};{}H", top + 1, lw + 2));
             if let Some(seq) = &self.pane_kitty {
                 frame.push_str(seq);
             }
@@ -1829,17 +1742,20 @@ impl App {
         }
         // Park the terminal cursor at the end of the query, the way fzf shows
         // a real block cursor in its input line.
-        let cursor_row = top + 2; // 1-based row of the prompt line
-        let cursor_col = 2 + str_width(&th.prompt) + str_width(&self.query);
+        let cursor_row = top + 1; // 1-based row of the prompt line
+        let cursor_col = 1 + str_width(&th.prompt) + str_width(&self.query);
         frame.push_str(&format!("{esc}[{cursor_row};{cursor_col}H{esc}[?25h"));
         write!(out, "{frame}")?;
-        out.flush()
+        out.flush()?;
+        self.drawn = Some((top, bh));
+        Ok(())
     }
 
-    /// Erase the panel lines (used when the picker exits).
-    fn clear_panel(&self, out: &mut io::Stdout) -> io::Result<()> {
-        let bh = self.box_h;
-        let top = self.pop_top;
+    /// Erase the band the last frame occupied (used when the picker exits and
+    /// by `C-l`). Falls back to the current box when nothing was drawn yet, and
+    /// forgets the band so the next `draw` starts from a clean screen.
+    fn clear_panel(&mut self, out: &mut io::Stdout) -> io::Result<()> {
+        let (top, bh) = self.drawn.unwrap_or((self.pop_top, self.box_h));
         let esc = char::from_u32(0x1b).unwrap();
         let mut s = String::new();
         for r in 0..bh {
@@ -1853,7 +1769,9 @@ impl App {
             s.push_str("\x1b_Ga=d\x1b\\");
         }
         write!(out, "{s}")?;
-        out.flush()
+        out.flush()?;
+        self.drawn = None;
+        Ok(())
     }
 
     /// Icon colour of a visible row. Directories and links keep the colour the
@@ -1868,7 +1786,7 @@ impl App {
 
     /// fzf prompt row: the `❯  ` glyph and the query. Everything fzf keeps out
     /// of the input (counter, depth, flags) moved to [`Self::info_line`], and
-    /// the browsed directory to the border label.
+    /// so did the browsed directory.
     fn prompt_line(&self) -> String {
         let esc = char::from_u32(0x1b).unwrap();
         let th = theme();
@@ -1908,7 +1826,9 @@ impl App {
 
     /// fzf info line under the prompt: the `matched/total` counter with the
     /// mark count fzf appends for `--multi`, the search depth, the status
-    /// flags and the one-shot notice, then the `─` rule that fills the row.
+    /// flags and the one-shot notice on the left, the browsed directory at the
+    /// right edge. No rule between them: the panel is frameless, and the gap
+    /// itself separates the two blocks.
     fn info_line(&self, w: usize) -> String {
         let esc = char::from_u32(0x1b).unwrap();
         let th = theme();
@@ -1926,10 +1846,15 @@ impl App {
             text.push_str(&format!("  {notice}"));
         }
         let mut out = format!("{esc}[{}m{text}", th.fg_sgr(th.info));
-        let fill = w.saturating_sub(str_width(&text) + 2);
-        if fill > 0 {
-            out.push_str(&format!("{esc}[{}m ", th.fg_sgr(th.separator)));
-            out.push_str(&"\u{2500}".repeat(fill.saturating_sub(1)));
+        let path = self.info_path();
+        let room = w.saturating_sub(str_width(&text) + 2);
+        if !path.is_empty() && room >= 8 {
+            // Two cells of air on both sides of the path, so it reads as the
+            // right-hand context and not as another flag.
+            let path = fit_left(&path, room.saturating_sub(2));
+            let gap = room.saturating_sub(str_width(&path) + 2);
+            out.push_str(&" ".repeat(gap + 2));
+            out.push_str(&format!("{esc}[{}m{path}", th.fg_sgr(th.info)));
         }
         out
     }
@@ -1940,27 +1865,39 @@ impl App {
         "[Alt-v] View  [Alt-p] Preview  [C-y] Sort  [C-d] Depth  [C-x] Mark  [?] Help".to_string()
     }
 
-    /// fzf footer row: the key hints, underlined white like the profile's
-    /// `--footer` line.
-    fn footer_line(&self) -> String {
+    /// Footer row: the key hints, fitted to the panel width and underlined when
+    /// the profile asks for it. A hint that does not fit is dropped whole, so
+    /// the row never ends in half a word.
+    fn footer_line(&self, w: usize) -> String {
         let esc = char::from_u32(0x1b).unwrap();
         let th = theme();
+        let room = w.saturating_sub(2);
+        let mut text = String::new();
+        for hint in self.footer_text().split("  ") {
+            let sep = if text.is_empty() { 0 } else { 2 };
+            if str_width(&text) + sep + str_width(hint) > room {
+                break;
+            }
+            if sep > 0 {
+                text.push_str("  ");
+            }
+            text.push_str(hint);
+        }
         let mut out = String::from("  ");
         out.push_str(&format!("{esc}[{}m", th.fg_sgr(th.footer_fg)));
         if th.footer_underline {
             out.push_str(&format!("{esc}[4m"));
         }
-        out.push_str(&self.footer_text());
+        out.push_str(&text);
         if th.footer_underline {
             out.push_str(&format!("{esc}[24m"));
         }
         out
     }
 
-    /// Browsed directory for the border label, in the `prompt_path()` shape the
-    /// old prompt used: anchor, separator, subpath. Trimmed from the left so
-    /// the changing tail of the path stays visible.
-    fn border_label(&self, max: usize) -> String {
+    /// Browsed directory for the tail of the info line, in the `prompt_path()`
+    /// shape the old prompt used: anchor, separator, subpath.
+    fn info_path(&self) -> String {
         let home = std::env::var("HOME").unwrap_or_default();
         let start = paths::tildify(&self.history.session_start().display().to_string(), &home);
         let current = paths::tildify(&self.root.display().to_string(), &home);
@@ -1975,12 +1912,12 @@ impl App {
             };
             format!("{}{}{}", pp.anchor, separator, pp.subpath)
         };
-        fit_left(&sanitize_display(&label), max)
+        sanitize_display(&label).to_string()
     }
 }
 
-/// Outer popup height: fzf's `--height=16` — sharp frame, prompt, info line,
-/// ten entry rows and the two-row footer.
+/// Default panel height: the prompt, the info line, the key hints and thirteen
+/// entry rows.
 const OUTER_ROWS: usize = 16;
 
 /// Default glyphs follow the fzf profile; colours come from neg.nvim's black,
@@ -2019,6 +1956,9 @@ struct Theme {
     fg_current: [u8; 3],
     hl: [u8; 3],
     hl_current: [u8; 3],
+    /// The nvim picker's split/separator tone. The standalone panel is
+    /// frameless and never draws it; the key stays parsed and dumped so
+    /// `--theme-map` still mirrors the nvim side value by value.
     border: [u8; 3],
     separator: [u8; 3],
     info: [u8; 3],
@@ -2321,7 +2261,7 @@ pub(crate) fn str_width(s: &str) -> usize {
 
 /// Keep the rightmost part of `s` that fits in `max` cells, prefixed with `…`.
 /// The tail of a path is the part that changes while browsing, so it is the
-/// part the border label keeps.
+/// part the info line keeps.
 fn fit_left(s: &str, max: usize) -> String {
     if max == 0 || s.is_empty() || str_width(s) <= max {
         return s.to_string();
@@ -2409,34 +2349,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod history_test {
-    #[test]
-    fn history_round_trips_and_disables() {
-        let dir = std::env::temp_dir().join("lusty_history_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("history");
-
-        std::env::set_var("LUSTY_HISTORY", &file);
-        super::store_history("sub/fi");
-        assert_eq!(super::load_history(), "sub/fi");
-
-        // Missing file reads as an empty query.
-        std::fs::remove_file(&file).unwrap();
-        assert_eq!(super::load_history(), "");
-
-        // "0" disables the feature entirely.
-        std::env::set_var("LUSTY_HISTORY", "0");
-        super::store_history("ignored");
-        assert!(!file.exists());
-        assert_eq!(super::load_history(), "");
-
-        std::env::remove_var("LUSTY_HISTORY");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[cfg(test)]
 mod pane_test {
     use super::*;
 
@@ -2456,10 +2368,6 @@ mod pane_test {
             show_dots: false,
         };
         let mut app = App::new(dir.to_path_buf(), opts);
-        // The query may come from the history file when other tests set it;
-        // the pane test only cares about the selected entry.
-        app.query.clear();
-        app.needs_rank = true;
         app.preview_on = true;
         app.set_ui(Some(14), Some(80));
         app.compute_box();
@@ -2665,7 +2573,7 @@ mod view_test {
         app.view = ViewMode::Grid;
         assert!(
             app.view_cols() > 1,
-            "a wide popup with 40 entries packs columns"
+            "a wide panel with 40 entries packs columns"
         );
         app.view = ViewMode::List;
         assert_eq!(app.view_cols(), 1, "list never splits into columns");
@@ -2759,12 +2667,9 @@ mod view_test {
             },
         );
         app.box_w = 60;
-        app.box_h = 16; // fzf --height=16: ten entry rows
+        app.box_h = 16; // the default panel height, thirteen entry rows
         app.pop_top = 0;
         app.kitty = false;
-        // A history file from a previous run must not filter the fixture.
-        app.query.clear();
-        app.needs_rank = true;
         (app, dir)
     }
 
@@ -2774,7 +2679,7 @@ mod view_test {
         app.view = ViewMode::List;
         let rows = frame_rows(&mut app);
         let hits: Vec<&String> = rows.iter().filter(|r| r.contains(".txt")).collect();
-        assert_eq!(hits.len(), 10, "list fills every entry row: {rows:?}");
+        assert_eq!(hits.len(), 13, "list fills every entry row: {rows:?}");
         for row in hits {
             assert_eq!(
                 row.matches(".txt").count(),
@@ -2825,7 +2730,7 @@ mod view_test {
             let tag = format!("strip_{mode:?}");
             let (mut app, dir) = layout_fixture(&tag);
             app.view = mode;
-            app.box_h = 4; // exactly one entry row
+            app.box_h = 2; // the prompt and exactly one entry row
             assert_eq!(app.list_rows(), 1, "{mode:?} has a single entry row");
             // Render first: the ranking (and the widest label) only exist
             // after a draw, and both feed the column math.
@@ -2860,7 +2765,7 @@ mod view_test {
     fn long_keeps_meta_without_header_when_two_rows_fit() {
         let (mut app, dir) = layout_fixture("two_rows");
         app.view = ViewMode::Long;
-        app.box_h = 6; // two entry rows, no space for the header
+        app.box_h = 5; // prompt, info line, hints and two entry rows
         assert_eq!(app.list_rows(), 2);
         assert!(app.shows_meta(), "meta columns fit in two rows");
         let rows = frame_rows(&mut app);
@@ -2904,10 +2809,11 @@ mod view_test {
             col(entry, "f00.txt"),
             "the NAME column starts where the labels start"
         );
-        // The header costs one entry row: box_h = 16 leaves nine, not ten.
+        // The header costs one entry row: box_h = 16 leaves twelve, not
+        // thirteen.
         assert_eq!(
             rows.iter().filter(|r| r.contains(".txt")).count(),
-            9,
+            12,
             "the header takes one row: {rows:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -3030,8 +2936,8 @@ mod view_test {
             .find(|r| r.contains("f00.txt"))
             .expect("marked row");
         assert!(
-            plain(marked).contains("\u{258c}✓f00.txt"),
-            "the gutter and the marker glyph precede a marked row: {:?}",
+            plain(marked).contains(" ✓f00.txt"),
+            "the marker glyph and its blank pointer cell precede a marked row: {:?}",
             plain(marked)
         );
 
@@ -3054,6 +2960,113 @@ mod view_test {
             "the info line counts the marks like fzf --multi: {:?}",
             plain(info)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The panel is drawn from its own first row: no border row above the
+    /// prompt, and the terminal cursor lands right after the query.
+    #[test]
+    fn the_panel_starts_on_its_first_row_and_parks_the_cursor_in_the_prompt() {
+        let (mut app, dir) = layout_fixture("origin");
+        app.pop_top = 3;
+        app.query = "f1".to_string();
+        app.needs_rank = true;
+        let esc = char::from_u32(0x1b).unwrap();
+        let mut buf: Vec<u8> = Vec::new();
+        app.draw(&mut buf).expect("render into a buffer");
+        let text = String::from_utf8_lossy(&buf);
+        assert!(
+            text.contains(&format!("{esc}[4;1H")),
+            "the prompt row is the first row drawn"
+        );
+        assert!(
+            !text.contains(&format!("{esc}[1;1H")),
+            "nothing is drawn above the panel"
+        );
+        // prompt 3 cells + the two query characters, one-based column.
+        assert!(
+            text.contains(&format!("{esc}[4;6H{esc}[?25h")),
+            "the cursor is parked after the query"
+        );
+        assert!(
+            text.contains(&format!("{esc}[19;1H")),
+            "the last row of a sixteen-row panel"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A narrow panel drops whole hints from the footer: a clipped hint reads
+    /// as a broken key name.
+    #[test]
+    fn the_footer_drops_whole_hints_that_do_not_fit() {
+        let (mut app, dir) = layout_fixture("footerfit");
+        app.box_w = 30;
+        let rows = frame_rows(&mut app);
+        let footer = rows
+            .iter()
+            .find(|r| r.contains("[Alt-v]"))
+            .expect("the footer row");
+        assert!(
+            footer.trim_end().ends_with("View"),
+            "the footer keeps whole hints only: {footer:?}"
+        );
+        assert!(
+            !footer.contains("[Alt-p]"),
+            "the next hint does not fit: {footer:?}"
+        );
+        // A wide panel shows every hint.
+        app.box_w = 120;
+        let rows = frame_rows(&mut app);
+        let footer = rows
+            .iter()
+            .find(|r| r.contains("[Alt-v]"))
+            .expect("the footer row");
+        assert!(footer.contains("[?] Help"), "wide footer: {footer:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The panel is frameless, so a shorter frame has to erase the rows the
+    /// taller one used: nothing else covers them.
+    #[test]
+    fn a_shorter_frame_erases_the_band_the_previous_one_occupied() {
+        let (mut app, dir) = layout_fixture("erase");
+        app.pop_top = 2;
+        let esc = char::from_u32(0x1b).unwrap();
+        let mut buf: Vec<u8> = Vec::new();
+        app.draw(&mut buf).expect("render the tall frame");
+        assert_eq!(app.drawn, Some((2, 16)));
+
+        // The help overlay shrinks back / a resize shrank the panel: the frame
+        // now ends at row 2 + 5, so rows 8..18 must be wiped.
+        app.box_h = 5;
+        let mut buf: Vec<u8> = Vec::new();
+        app.draw(&mut buf).expect("render the short frame");
+        let text = String::from_utf8_lossy(&buf);
+        for row in [7, 12, 18] {
+            assert!(
+                text.contains(&format!("{esc}[{row};1H{esc}[K")),
+                "old row {row} is erased"
+            );
+        }
+        assert_eq!(app.drawn, Some((2, 5)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A resize keeps the panel under the launch command line; only a terminal
+    /// too short for the panel pulls it up, and growing again restores it.
+    #[test]
+    fn a_resize_keeps_the_anchor_until_the_panel_stops_fitting() {
+        let (mut app, dir) = layout_fixture("resize");
+        app.anchor = 20;
+        app.resize_to(80, 40);
+        assert_eq!(app.pop_top, 20, "the panel hangs from its anchor");
+        app.resize_to(80, 100);
+        assert_eq!(app.pop_top, 20, "growing the terminal does not move it");
+        app.resize_to(80, 20);
+        assert_eq!(app.box_h, 16);
+        assert_eq!(app.pop_top, 4, "a short terminal pulls it up");
+        app.resize_to(80, 100);
+        assert_eq!(app.pop_top, 20, "growing back restores the anchor");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -3107,7 +3120,7 @@ mod contrast_invariants {
             let ratio = contrast::contrast_ratio(fg, t.bg);
             assert!(
                 ratio >= contrast::MIN_TEXT,
-                "the {name} tone is {ratio:.2}:1 on the popup, need {}:1",
+                "the {name} tone is {ratio:.2}:1 on the panel, need {}:1",
                 contrast::MIN_TEXT
             );
         }
@@ -3126,7 +3139,7 @@ mod contrast_invariants {
         }
 
         // All cold roles stay in neg's blue/steel hue family and below the
-        // chroma of the old #005faf accent (0.148), so the frame is not neon.
+        // chroma of the old #005faf accent (0.148), so no role is neon.
         for color in [
             t.fg,
             t.fg_current,
@@ -3153,25 +3166,28 @@ mod contrast_invariants {
     }
 
     #[test]
-    fn the_frame_and_selection_cues_stay_perceivable() {
+    fn the_selection_and_rule_cues_stay_perceivable() {
         let t = theme_default();
         let marker = contrast::contrast_ratio(t.marker_fg, t.bg);
         assert!(
             marker >= contrast::MIN_UI,
-            "the marker is {marker:.2}:1 on the popup, need {}:1",
+            "the marker is {marker:.2}:1 on the panel, need {}:1",
             contrast::MIN_UI
         );
+        // The standalone panel is frameless, so `separator` is the only rule it
+        // draws; `border` stays in the shared palette for the nvim picker's
+        // split and has to clear the same floor there.
         for (name, color) in [("border", t.border), ("separator", t.separator)] {
             let ratio = contrast::contrast_ratio(color, t.bg);
             assert!(
                 ratio >= contrast::MIN_DECOR,
-                "the {name} is {ratio:.2}:1 on the popup, need {}:1",
+                "the {name} is {ratio:.2}:1 on the panel, need {}:1",
                 contrast::MIN_DECOR
             );
         }
         assert!(
             contrast::contrast_ratio(t.border, t.bg) > contrast::contrast_ratio(t.separator, t.bg),
-            "the outer frame stays stronger than an internal separator"
+            "the shared palette keeps the outer tone above the internal rule"
         );
     }
 
@@ -3545,28 +3561,34 @@ mod ported_test {
         assert!(frame.contains("a,b./c,d"), "frame lost characters: {frame}");
     }
 
-    /// The prompt says where you are *relative to the launch directory*, the
+    /// The info line says where you are *relative to the launch directory*, the
     /// way the shell version's prompt does: anchor, `>` and the subpath, with
     /// `*` when the launch directory sits below the current one.
     #[test]
-    fn the_prompt_names_the_launch_anchor_and_the_browsed_subpath() {
+    fn the_info_line_names_the_launch_anchor_and_the_browsed_subpath() {
         let dir = nav_fixture("anchor");
         let start = dir.clone();
         let mut app = quiet_app(&dir);
-        let text = plain(&app.border_label(80));
+        let text = plain(&app.info_path());
         assert!(!text.contains('>'), "no separator at the start dir: {text}");
 
         app.navigate(start.join("sub"));
-        let text = plain(&app.border_label(80));
+        let text = plain(&app.info_path());
         assert!(text.contains(" > sub"), "anchored subpath: {text}");
         assert!(!text.contains("sub/sub"));
 
         app.navigate(start.parent().unwrap().to_path_buf());
-        let text = plain(&app.border_label(80));
+        let text = plain(&app.info_path());
         assert!(text.contains("*>"), "the launch dir is below: {text}");
         assert!(
             text.contains("anchor"),
             "the subpath names the launch dir: {text}"
+        );
+        // The path reaches the rendered panel, not just the helper.
+        let frame = frame_rows(&mut app).join("\n");
+        assert!(
+            frame.contains("anchor"),
+            "the info line lost the path: {frame}"
         );
     }
 

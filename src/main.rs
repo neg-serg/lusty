@@ -195,8 +195,8 @@ fn main() {
   root      start directory (default: current)
   --depth N listing depth (default 2)
   --skip a,b  directories skipped (default pic,tmp)
-  --rows N  popup total height incl borders (default 16, fzf --height)
-  --width N popup total width incl borders (default: full terminal width)
+  --rows N  panel height in rows, no frame (default 16, fzf --height)
+  --width N panel width in columns, no frame (default: full terminal width)
   --long    same as --view long (eza -l style rows)
   --view M  list (default, one entry per row like fzf), grid (adaptive
             columns), or long;

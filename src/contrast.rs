@@ -1,6 +1,6 @@
 //! WCAG 2.1 contrast math and the floors the picker's colours must meet.
 //!
-//! The popup paints text on an opaque background and highlights cells with
+//! The panel paints text on an opaque background and highlights cells with
 //! backgrounds of their own, so every foreground/background pair is a
 //! legibility claim. Rather than eyeballing it, the ratios are computed here
 //! and asserted in tests: a colour change that drops below its floor fails the

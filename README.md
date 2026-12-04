@@ -21,9 +21,7 @@ content ramp on black and a spruce selection marker.
   (`--columns perm,user,size,time`, env `LUSTY_COLUMNS`),
   sorting (`--sort name|ext|size|time`, `--reverse`, `--dirs-first`),
   icons (`LUSTY_ICONS=1` or `--icons`), runtime search depth (`C-d`, 1..6), a
-  starting query (`--query`), a restored last query
-  (`$XDG_STATE_HOME/lusty/history`; `LUSTY_HISTORY` overrides the file,
-  `LUSTY_HISTORY=0` disables), a display-cell-aware grid (CJK/emoji names stay
+  starting query (`--query`), a display-cell-aware grid (CJK/emoji names stay
   aligned), the shared `theme.toml` (fzf-compatible glyphs + neg.nvim palette,
   the same file as the nvim picker) and an asynchronous right-hand preview pane
   (chafa / git diff / man) that places images with the kitty graphics protocol
@@ -68,8 +66,7 @@ the start, `--long` is an alias for `--view long`), C-y cycles the sort order
 depth (1..6), C-l repaints the picker, `alt-p` toggles the preview pane.
 Esc/C-c/C-g walk back to the directory
 the picker was launched from and only leave the picker when pressed there
-(`--locked` starts in locked mode). The last typed query is restored on the
-next run.
+(`--locked` starts in locked mode). The prompt starts empty on every run.
 
 The browse-mode keys — history, parent/home/root jumps, `H`/`I`/`L`/`R`
 toggles, `?` help, path insertion and clipboard copy — are ported from
@@ -85,16 +82,18 @@ state does not depend on a tint alone.
 
 `list` (the default, matching fzf) is one entry per row: the current row starts
 with the `▶` pointer and takes the `fg+` colour, its matched characters take
-`hl+`, every other row keeps the `▌` gutter (so the pointer column reads as a
-bar) and the LS_COLORS name colour with `hl` matches. `grid` packs adaptive
-columns across the popup; `long` puts the eza `-l` style mode/size/date in front
-of each name, under a `PERM USER SIZE MODIFIED NAME` header whose columns line
-up with the rows. The info line under the prompt carries `matched/total`, the
-mark count, the search depth and the `H`/`I`/`L`/`R` flags, so a filter that
-hides everything is visible at a glance; the browsed directory rides in the
-border label and the footer lists the key hints.
+`hl+`, every other row keeps a blank cell there and the LS_COLORS name colour
+with `hl` matches. The panel has no frame: the prompt is the first row, the
+entries follow it, and the key hints close the panel, so nothing but the query
+and the names draws the eye. `grid` packs adaptive columns across the panel;
+`long` puts the eza `-l` style mode/size/date in front of each name, under a
+`PERM USER SIZE MODIFIED NAME` header whose columns line up with the rows. The
+info line under the prompt carries `matched/total`, the mark count, the search
+depth and the `H`/`I`/`L`/`R` flags on the left and the browsed directory at its
+right edge, so a filter that hides everything is visible at a glance and the
+path is never in the query's way.
 
-A window with a single entry row (`--rows 4`) becomes a horizontal strip in
+A window with a single entry row (`--rows 2`) becomes a horizontal strip in
 every mode: `list` and `long` drop the meta columns and the header there
 instead of showing one result at a time. The meta columns return with two
 entry rows, the header with three.
@@ -150,7 +149,7 @@ Invariants (each one is asserted in the test suite):
   unparsable key is reported on stderr and the rest of the spec still applies.
 - **the help overlay is the keymap**: `?` renders `Action::ALL` order from the
   same table the dispatcher reads, so a rebind shows up immediately and an
-  unbound action disappears. The overlay is scrollable and grows the popup
+  unbound action disappears. The overlay is scrollable and grows the panel
   instead of clipping itself to the entry rows.
 - **printable action keys are shadows of real characters**: `/`, `[`, `\` and
   `?` act only while the prompt is empty. With text in the prompt they are
@@ -166,7 +165,7 @@ Invariants (each one is asserted in the test suite):
   the ends instead of wrapping; the launch directory stays reachable from
   anywhere, which is what makes `cancel` a jump instead of an exit.
 - **no state is encoded in colour alone**: `H`/`I`/`L`/`R`, `(N)` marks and
-  `-N` are letters and digits, and the `▶`/`▌`/`✓` glyphs are shapes, not
+  `-N` are letters and digits, and the `▶`/`✓` glyphs are shapes, not
   tints (see Colour invariants).
 
 Environment and flags for this layer:
@@ -201,12 +200,13 @@ Oklab to keep the list → match → current-match → current-line ramp monoton
 in perceptual lightness; cold roles also stay inside the theme's hue and chroma
 envelope. Every functional text role meets WCAG 2.x AA (4.5:1) on the default
 black background, the selection marker meets the 3:1 non-text floor, and the
-border/separator remain above the decorative-visibility floor.
+separator — the only rule the frameless panel draws — stays above the
+decorative-visibility floor.
 
 `src/contrast.rs` guards custom themes at load time: the current line, query
 and footer fall back to their defaults when a hand-edited background would
 swallow them. Other custom roles remain verbatim, including deliberately dim
-ones. The pointer/marker/gutter are different glyphs, so the cursor and marks
+ones. The pointer and the marker are different glyphs, so the cursor and marks
 are never encoded in colour alone.
 
 ## serve protocol
